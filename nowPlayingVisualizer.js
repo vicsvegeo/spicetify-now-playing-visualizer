@@ -1,6 +1,6 @@
 // NAME: Now Playing Visualizer
 // AUTHOR: blappsdev
-// VERSION: 1.0.1
+// VERSION: 1.0.2
 // DESCRIPTION: Turns the cover art in Spotify's Now Playing view into an audio visualizer.
 // Driven by Spotify's audio analysis (loudness, pitch, beats and sections, synced to playback).
 // Shows in three places:
@@ -746,7 +746,8 @@
 
   // ---- mounting ----
   function mountAll() {
-    const aside = document.querySelector("aside.NowPlayingView");
+    const aside = document.querySelector('aside.NowPlayingView, aside[aria-label="Now playing view"]') ||
+      document.querySelector('[data-testid="cover-drop-target"]')?.closest("aside");
 
     // Side panel: cover overlay.
     const host = aside?.querySelector('[data-testid="cover-drop-target"]') || aside?.querySelector('[data-testid="track-visual-enhancement"]');
@@ -755,7 +756,9 @@
     else dropInstance("panel");
 
     // Side panel: Canvas video replacement.
-    const video = aside?.querySelector(".canvasVideoContainerNPV");
+    const video = aside?.querySelector(".canvasVideoContainerNPV") ||
+      // Spotify 1.3.13 hashed the Canvas class names: Canvas clips are the muted, looping videos (music videos are not).
+      [...(aside?.querySelectorAll("video") || [])].filter((v) => v.clientWidth > 150 && v.loop && v.muted).map((v) => v.parentElement)[0];
     if (video) {
       ensureInstance("tall", video, () => aside.querySelector('[data-testid="track-visual-enhancement"]'));
       if (!pill.isConnected) document.body.appendChild(pill);
