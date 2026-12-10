@@ -79,7 +79,7 @@ Run the installer again first. If it's still broken, Spotify may have changed it
 ---
 
 ## For developers
-- [`nowPlayingVisualizer.js`](nowPlayingVisualizer.js) is the whole extension: one file with no dependencies, drawn on a 2D canvas.
+- [`nowPlayingVisualizer.js`](nowPlayingVisualizer.js) is the whole extension: one file with no dependencies, drawn with WebGL2 (instanced shapes and a few shader quads, about ten draw calls a frame, capped at 60fps).
 - Manual install: copy it into your Spicetify `Extensions` folder, then run `spicetify config extensions nowPlayingVisualizer.js` and `spicetify apply`.
 - The Windows installer builds with the C# compiler that ships with Windows: `powershell -ExecutionPolicy Bypass -File installer\windows\build.ps1`.
 - The Mac installer app builds on any OS: `python installer/mac/build_app.py` (needs Pillow).

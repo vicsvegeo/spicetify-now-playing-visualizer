@@ -1,6 +1,6 @@
 // NAME: Now Playing Visualizer
 // AUTHOR: blappsdev
-// VERSION: 1.0.2
+// VERSION: 1.1.0
 // DESCRIPTION: Turns the cover art in Spotify's Now Playing view into an audio visualizer.
 // Driven by Spotify's audio analysis (loudness, pitch, beats and sections, synced to playback).
 // Shows in three places:
@@ -273,14 +273,16 @@
     return lerp(audio.levels[i], audio.levels[Math.min(LEVELS - 1, i + 1)], p - i);
   };
 
-  function hexA(color, alpha) {
+  // ---- colors ----
+  // "#rrggbb" -> [r, g, b] in 0..1
+  function rgb(color) {
     const m = /^#?([0-9a-f]{6})$/i.exec(color || "");
-    if (!m) return `rgba(30,215,96,${alpha})`;
-    const n = parseInt(m[1], 16);
-    return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${alpha})`;
+    const n = m ? parseInt(m[1], 16) : 0x1ed760;
+    return [(n >> 16) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
   }
+  const mixRgb = (a, b, k) => [lerp(a[0], b[0], k), lerp(a[1], b[1], k), lerp(a[2], b[2], k)];
 
-  // ---- drawing primitives ----
+  // ---- 2D-built textures (rebuilt only when the track or size changes) ----
   function buildBackground(inst, W, H) {
     const off = document.createElement("canvas");
     off.width = W;
@@ -305,89 +307,380 @@
     inst.bg = off;
   }
 
-  function drawBackground(ctx, inst, W, H) {
+  // Track title and artist for the stage view, with their blurred shadow.
+  let titleCache = null;
+  function titleImage(W, H) {
+    if (!track.name) return null;
+    const key = `${track.name}|${track.artist}|${W}|${H}`;
+    if (titleCache?.key !== key) {
+      const fam = getComputedStyle(document.body).fontFamily || "sans-serif";
+      const size = Math.round(Math.min(W, H) * 0.05);
+      const pad = Math.ceil(size * 1.2);
+      const x = W * 0.035, y = H - H * 0.07;
+      const top = Math.max(0, Math.floor(y - size * 1.75 - pad));
+      const c = document.createElement("canvas");
+      c.width = Math.min(W, Math.ceil(W * 0.6 + x + pad));
+      c.height = H - top;
+      const o = c.getContext("2d");
+      o.shadowColor = "rgba(0,0,0,0.7)";
+      o.shadowBlur = size * 0.4;
+      o.fillStyle = "#fff";
+      o.font = `700 ${size}px ${fam}`;
+      o.fillText(track.name, x, y - size * 0.75 - top, W * 0.6);
+      o.fillStyle = "rgba(255,255,255,0.7)";
+      o.font = `500 ${Math.round(size * 0.55)}px ${fam}`;
+      o.fillText(track.artist, x, y - top, W * 0.6);
+      titleCache = { key, canvas: c, top };
+    }
+    return titleCache;
+  }
+
+  // ---- WebGL renderer ----
+  // Everything is drawn on the GPU: the shapes (bars, stars, particles, rings) as instanced quads
+  // shaded by a signed-distance function, and the glow, blob outline and cover disc as one quad each.
+  // A frame is about ten draw calls regardless of how many particles or stars are on screen.
+  const VS_QUAD = `#version 300 es
+    in vec2 a_corner;
+    uniform vec2 u_res;
+    uniform vec4 u_rect;
+    out vec2 v_px;
+    out vec2 v_uv;
+    void main() {
+      v_uv = a_corner * 0.5 + 0.5;
+      v_px = u_rect.xy + v_uv * u_rect.zw;
+      vec2 clip = v_px / u_res * 2.0 - 1.0;
+      gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+    }`;
+
+  // Instanced shapes. Each instance is a segment p0->p1 with a half width, drawn as a capsule
+  // (round ends), a box (square ends) or, when ringR > 0, a circle outline of radius ringR.
+  // Color is a gradient from col0 at p0 to col1 at p1 (straight alpha).
+  const VS_SHAPE = `#version 300 es
+    in vec2 a_corner;
+    in vec4 a_seg;   // x0 y0 x1 y1
+    in vec4 a_shape; // halfWidth, ringR, round, _
+    in vec4 a_col0;
+    in vec4 a_col1;
+    uniform vec2 u_res;
+    out vec2 v_local;
+    out float v_len;
+    out vec3 v_shape;
+    out vec4 v_c0;
+    out vec4 v_c1;
+    void main() {
+      vec2 p0 = a_seg.xy, p1 = a_seg.zw;
+      vec2 d = p1 - p0;
+      float len = length(d);
+      vec2 dir = len > 1e-4 ? d / len : vec2(1.0, 0.0);
+      vec2 nrm = vec2(-dir.y, dir.x);
+      float hw = a_shape.x + 1.5;
+      float along = mix(-hw, len + hw, a_corner.x * 0.5 + 0.5);
+      float across = a_corner.y * hw;
+      vec2 pos = p0 + dir * along + nrm * across;
+      v_local = vec2(along, across);
+      v_len = len;
+      v_shape = a_shape.xyz;
+      v_c0 = a_col0;
+      v_c1 = a_col1;
+      vec2 clip = pos / u_res * 2.0 - 1.0;
+      gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+    }`;
+  const FS_SHAPE = `#version 300 es
+    precision highp float;
+    in vec2 v_local;
+    in float v_len;
+    in vec3 v_shape;
+    in vec4 v_c0;
+    in vec4 v_c1;
+    out vec4 o;
+    void main() {
+      float hw = v_shape.x, d;
+      if (v_shape.y > 0.0) {
+        d = abs(length(v_local) - v_shape.y) - (hw - v_shape.y);
+      } else if (v_shape.z > 0.5) {
+        float t = clamp(v_local.x, 0.0, v_len);
+        d = length(vec2(v_local.x - t, v_local.y)) - hw;
+      } else {
+        vec2 q = vec2(abs(v_local.x - v_len * 0.5) - v_len * 0.5, abs(v_local.y) - hw);
+        d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+      }
+      float cov = clamp(0.5 - d, 0.0, 1.0);
+      vec4 c = mix(v_c0, v_c1, v_len > 0.0 ? clamp(v_local.x / v_len, 0.0, 1.0) : 0.0);
+      o = vec4(c.rgb * c.a, c.a) * cov;
+    }`;
+
+  const FS_TEX = `#version 300 es
+    precision highp float;
+    in vec2 v_uv;
+    uniform sampler2D u_tex;
+    out vec4 o;
+    void main() { o = texture(u_tex, v_uv); }`;
+
+  // Radial gradient: color (straight alpha) at radius <= r0 fading to transparent at r1.
+  const FS_GLOW = `#version 300 es
+    precision highp float;
+    in vec2 v_px;
+    uniform vec2 u_c;
+    uniform vec2 u_r;
+    uniform vec4 u_col;
+    out vec4 o;
+    void main() {
+      float k = 1.0 - clamp((length(v_px - u_c) - u_r.x) / (u_r.y - u_r.x), 0.0, 1.0);
+      o = vec4(u_col.rgb, 1.0) * u_col.a * k;
+    }`;
+
+  // Closed outline whose radius follows the levels; u_r holds BLOB_N + 1 radii around the circle.
+  const BLOB_N = 96;
+  const FS_BLOB = `#version 300 es
+    precision highp float;
+    in vec2 v_px;
+    uniform vec2 u_c;
+    uniform float u_start;
+    uniform float u_r[${BLOB_N + 1}];
+    uniform float u_width;
+    uniform vec4 u_col;
+    out vec4 o;
+    void main() {
+      vec2 p = v_px - u_c;
+      float f = fract((atan(p.y, p.x) - u_start) / 6.2831853) * ${BLOB_N}.0;
+      int i = int(floor(f));
+      float r = mix(u_r[i], u_r[min(i + 1, ${BLOB_N})], f - float(i));
+      float d = abs(length(p) - r) - u_width * 0.5;
+      o = vec4(u_col.rgb, 1.0) * u_col.a * clamp(0.5 - d, 0.0, 1.0);
+    }`;
+
+  // The spinning cover: soft shadow, dark disc with the rotated cover clipped into it, spindle hole.
+  const FS_DISC = `#version 300 es
+    precision highp float;
+    in vec2 v_px;
+    uniform vec2 u_c;
+    uniform float u_inner;
+    uniform float u_angle;
+    uniform float u_hasCover;
+    uniform sampler2D u_tex;
+    out vec4 o;
+    void main() {
+      vec2 p = v_px - u_c;
+      float d = length(p);
+      vec4 col = vec4(0.0, 0.0, 0.0, 0.55 * (1.0 - clamp((d - 0.9 * u_inner) / (0.32 * u_inner), 0.0, 1.0)));
+      vec4 disc = vec4(0.094, 0.094, 0.094, 1.0);
+      if (u_hasCover > 0.5) {
+        float cs = cos(u_angle), sn = sin(u_angle);
+        vec2 q = vec2(cs * p.x + sn * p.y, -sn * p.x + cs * p.y);
+        vec4 t = texture(u_tex, q / (2.0 * u_inner) + 0.5);
+        disc = t + (1.0 - t.a) * disc;
+      }
+      float inDisc = clamp(u_inner - d + 0.5, 0.0, 1.0);
+      col = disc * inDisc + col * (1.0 - inDisc);
+      float inHole = clamp(u_inner * 0.08 - d + 0.5, 0.0, 1.0);
+      o = vec4(0.071, 0.071, 0.071, 1.0) * inHole + col * (1.0 - inHole);
+    }`;
+
+  const FLOATS_PER_SHAPE = 16;
+
+  function createGL(canvas) {
+    const gl = canvas.getContext("webgl2", { antialias: false, alpha: true, premultipliedAlpha: true, powerPreference: "low-power" });
+    if (!gl) return null;
+
+    const compile = (vs, fs) => {
+      const p = gl.createProgram();
+      for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+        gl.attachShader(p, sh);
+      }
+      gl.bindAttribLocation(p, 0, "a_corner");
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+      const u = {};
+      const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+      for (let i = 0; i < n; i++) {
+        const name = gl.getActiveUniform(p, i).name.replace(/\[0\]$/, "");
+        u[name] = gl.getUniformLocation(p, name);
+      }
+      return { p, u };
+    };
+
+    const corners = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, corners);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+
+    // Plain quad VAO for the full-quad programs.
+    const quadVao = gl.createVertexArray();
+    gl.bindVertexArray(quadVao);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+    // Instanced VAO for shapes.
+    const shape = compile(VS_SHAPE, FS_SHAPE);
+    const shapeVao = gl.createVertexArray();
+    gl.bindVertexArray(shapeVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, corners);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    const instBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+    ["a_seg", "a_shape", "a_col0", "a_col1"].forEach((name, k) => {
+      const loc = gl.getAttribLocation(shape.p, name);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, FLOATS_PER_SHAPE * 4, k * 16);
+      gl.vertexAttribDivisor(loc, 1);
+    });
+    gl.bindVertexArray(null);
+
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.enable(gl.BLEND);
+
+    return {
+      gl,
+      quadVao,
+      shapeVao,
+      instBuf,
+      shape,
+      tex: compile(VS_QUAD, FS_TEX),
+      glow: compile(VS_QUAD, FS_GLOW),
+      blob: compile(VS_QUAD, FS_BLOB),
+      disc: compile(VS_QUAD, FS_DISC),
+      data: new Float32Array(FLOATS_PER_SHAPE * 1024),
+      count: 0,
+      blobR: new Float32Array(BLOB_N + 1),
+      textures: new Map(), // slot -> { tex, src }
+      W: 0,
+      H: 0,
+    };
+  }
+
+  // Uploads `src` into the texture for `slot` if it changed since last time.
+  function texFor(R, slot, src, mips) {
+    const { gl } = R;
+    let t = R.textures.get(slot);
+    if (!t) R.textures.set(slot, (t = { tex: gl.createTexture(), src: null }));
+    gl.bindTexture(gl.TEXTURE_2D, t.tex);
+    if (t.src !== src) {
+      t.src = src;
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      if (mips) gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mips ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+    }
+    return t.tex;
+  }
+
+  function useQuad(R, prog, x, y, w, h) {
+    const { gl } = R;
+    gl.useProgram(prog.p);
+    gl.bindVertexArray(R.quadVao);
+    gl.uniform2f(prog.u.u_res, R.W, R.H);
+    gl.uniform4f(prog.u.u_rect, x, y, w, h);
+  }
+  const drawQuad = (R) => R.gl.drawArrays(R.gl.TRIANGLE_STRIP, 0, 4);
+
+  // Queue one shape; rgb arrays in 0..1, alphas straight.
+  function pushShape(R, x0, y0, x1, y1, hw, ringR, round, c0, a0, c1, a1) {
+    if (R.count * FLOATS_PER_SHAPE >= R.data.length) {
+      const bigger = new Float32Array(R.data.length * 2);
+      bigger.set(R.data);
+      R.data = bigger;
+    }
+    const d = R.data, i = R.count++ * FLOATS_PER_SHAPE;
+    d[i] = x0; d[i + 1] = y0; d[i + 2] = x1; d[i + 3] = y1;
+    d[i + 4] = hw; d[i + 5] = ringR; d[i + 6] = round ? 1 : 0; d[i + 7] = 0;
+    d[i + 8] = c0[0]; d[i + 9] = c0[1]; d[i + 10] = c0[2]; d[i + 11] = a0;
+    d[i + 12] = c1[0]; d[i + 13] = c1[1]; d[i + 14] = c1[2]; d[i + 15] = a1;
+  }
+
+  // Draw the queued shapes; additive for the particles' "lighter" glow.
+  function flushShapes(R, additive) {
+    if (!R.count) return;
+    const { gl } = R;
+    gl.blendFunc(gl.ONE, additive ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(R.shape.p);
+    gl.uniform2f(R.shape.u.u_res, R.W, R.H);
+    gl.bindVertexArray(R.shapeVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, R.instBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, R.data.subarray(0, R.count * FLOATS_PER_SHAPE), gl.STREAM_DRAW);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, R.count);
+    R.count = 0;
+    if (additive) gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  }
+
+  // ---- scene pieces ----
+  function drawBackground(R, inst, W, H) {
     if (!inst.bg || inst.bg.width !== W || inst.bg.height !== H) buildBackground(inst, W, H);
-    ctx.save();
     const zoom = 1 + 0.03 * audio.beat;
-    ctx.translate(W / 2, H / 2);
-    ctx.scale(zoom, zoom);
-    ctx.drawImage(inst.bg, -W / 2, -H / 2, W, H);
-    ctx.restore();
+    R.gl.activeTexture(R.gl.TEXTURE0);
+    texFor(R, "bg", inst.bg, false);
+    useQuad(R, R.tex, (W - W * zoom) / 2, (H - H * zoom) / 2, W * zoom, H * zoom);
+    drawQuad(R);
   }
 
-  function drawGlow(ctx, cx, cy, inner, reach, c1) {
-    const W = ctx.canvas.width, H = ctx.canvas.height;
-    const glow = ctx.createRadialGradient(cx, cy, inner * 0.8, cx, cy, inner + reach * (0.6 + audio.amp));
-    glow.addColorStop(0, hexA(c1, 0.35 + 0.35 * audio.beat));
-    glow.addColorStop(1, hexA(c1, 0));
-    ctx.fillStyle = glow;
-    ctx.fillRect(0, 0, W, H);
+  function drawGlow(R, cx, cy, inner, reach, c1) {
+    const r1 = inner + reach * (0.6 + audio.amp);
+    useQuad(R, R.glow, cx - r1, cy - r1, r1 * 2, r1 * 2);
+    const c = rgb(c1);
+    R.gl.uniform2f(R.glow.u.u_c, cx, cy);
+    R.gl.uniform2f(R.glow.u.u_r, inner * 0.8, r1);
+    R.gl.uniform4f(R.glow.u.u_col, c[0], c[1], c[2], 0.35 + 0.35 * audio.beat);
+    drawQuad(R);
   }
 
-  function drawRing(ctx, cx, cy, inner, maxLen, bars, c1, c2, widthScale = 0.55) {
+  function drawRing(R, cx, cy, inner, maxLen, bars, c1, c2, widthScale = 0.55) {
     const total = bars * 2;
-    ctx.lineCap = "round";
-    ctx.lineWidth = Math.max(1.5, ((2 * Math.PI * inner) / total) * widthScale);
-    const grad = ctx.createRadialGradient(cx, cy, inner, cx, cy, inner + maxLen);
-    grad.addColorStop(0, c1);
-    grad.addColorStop(1, c2);
-    ctx.strokeStyle = grad;
-    ctx.beginPath();
+    const hw = Math.max(1.5, ((2 * Math.PI * inner) / total) * widthScale) / 2;
+    const a = rgb(c1), b = rgb(c2);
     const base = inner + Math.max(3, inner * 0.04);
+    // Matches the old radial gradient: c1 at the disc edge to c2 at full length.
+    const colorAt = (r) => mixRgb(a, b, (r - inner) / maxLen);
+    const cBase = colorAt(base);
     for (let j = 0; j < total; j++) {
       const x = (j < bars ? j : total - 1 - j) / (bars - 1);
       const len = 2 + level(x) * maxLen;
-      const a = -Math.PI / 2 + (j / total) * Math.PI * 2 + audio.angle * 0.2;
-      const cos = Math.cos(a), sin = Math.sin(a);
-      ctx.moveTo(cx + cos * base, cy + sin * base);
-      ctx.lineTo(cx + cos * (base + len), cy + sin * (base + len));
+      const ang = -Math.PI / 2 + (j / total) * Math.PI * 2 + audio.angle * 0.2;
+      const cos = Math.cos(ang), sin = Math.sin(ang);
+      pushShape(R, cx + cos * base, cy + sin * base, cx + cos * (base + len), cy + sin * (base + len), hw, 0, true, cBase, 1, colorAt(base + len), 1);
     }
-    ctx.stroke();
+    flushShapes(R, false);
   }
 
-  // Smooth outline that bulges with the levels, drawn outside the bar ring.
-  function drawBlob(ctx, cx, cy, radius, amp, c2) {
-    const N = 96;
-    ctx.beginPath();
-    for (let j = 0; j <= N; j++) {
-      const x = (j <= N / 2 ? j : N - j) / (N / 2);
-      const r = radius + level(x) * amp;
-      const a = -Math.PI / 2 + (j / N) * Math.PI * 2 - audio.angle * 0.35;
-      const px = cx + Math.cos(a) * r, py = cy + Math.sin(a) * r;
-      j ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+  function drawBlob(R, cx, cy, radius, amp, c2) {
+    for (let j = 0; j <= BLOB_N; j++) {
+      const x = (j <= BLOB_N / 2 ? j : BLOB_N - j) / (BLOB_N / 2);
+      R.blobR[j] = radius + level(x) * amp;
     }
-    ctx.closePath();
-    ctx.lineWidth = Math.max(1.5, radius * 0.012);
-    ctx.strokeStyle = hexA(c2, 0.35 + 0.4 * audio.beat);
-    ctx.stroke();
+    let maxR = 0;
+    for (const r of R.blobR) maxR = Math.max(maxR, r);
+    const lw = Math.max(1.5, radius * 0.012);
+    const ext = maxR + lw + 2;
+    useQuad(R, R.blob, cx - ext, cy - ext, ext * 2, ext * 2);
+    const c = rgb(c2);
+    R.gl.uniform2f(R.blob.u.u_c, cx, cy);
+    R.gl.uniform1f(R.blob.u.u_start, -Math.PI / 2 - audio.angle * 0.35);
+    R.gl.uniform1fv(R.blob.u.u_r, R.blobR);
+    R.gl.uniform1f(R.blob.u.u_width, lw);
+    R.gl.uniform4f(R.blob.u.u_col, c[0], c[1], c[2], 0.35 + 0.4 * audio.beat);
+    drawQuad(R);
   }
 
-  function drawDisc(ctx, cx, cy, inner) {
-    ctx.save();
-    ctx.beginPath();
-    ctx.arc(cx, cy, inner, 0, Math.PI * 2);
-    ctx.closePath();
-    ctx.shadowColor = "rgba(0,0,0,0.6)";
-    ctx.shadowBlur = inner * 0.2;
-    ctx.fillStyle = "#181818";
-    ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.clip();
-    if (track.cover) {
-      ctx.translate(cx, cy);
-      ctx.rotate(audio.angle);
-      ctx.drawImage(track.cover, -inner, -inner, inner * 2, inner * 2);
-    }
-    ctx.restore();
-    ctx.beginPath();
-    ctx.arc(cx, cy, inner * 0.08, 0, Math.PI * 2);
-    ctx.fillStyle = "#121212";
-    ctx.fill();
+  function drawDisc(R, cx, cy, inner) {
+    const ext = inner * 1.25 + 2;
+    useQuad(R, R.disc, cx - ext, cy - ext, ext * 2, ext * 2);
+    R.gl.activeTexture(R.gl.TEXTURE0);
+    if (track.cover) texFor(R, "cover", track.cover, true);
+    R.gl.uniform2f(R.disc.u.u_c, cx, cy);
+    R.gl.uniform1f(R.disc.u.u_inner, inner);
+    R.gl.uniform1f(R.disc.u.u_angle, audio.angle);
+    R.gl.uniform1f(R.disc.u.u_hasCover, track.cover ? 1 : 0);
+    drawQuad(R);
   }
 
-  function updateDrawShocks(ctx, inst, cx, cy, inner, scale, dt, c2) {
+  function updateDrawShocks(R, inst, cx, cy, inner, scale, dt, c2) {
     if (audio.onset) inst.shocks.push({ r: inner, a: Math.min(0.8, 0.3 + audio.onset * 0.4) });
-    ctx.lineWidth = Math.max(1, scale * 0.006);
+    const hw = Math.max(1, scale * 0.006) / 2;
+    const c = rgb(c2);
     for (let i = inst.shocks.length - 1; i >= 0; i--) {
       const s = inst.shocks[i];
       s.r += dt * scale * 0.55;
@@ -396,14 +689,12 @@
         inst.shocks.splice(i, 1);
         continue;
       }
-      ctx.beginPath();
-      ctx.arc(cx, cy, s.r, 0, Math.PI * 2);
-      ctx.strokeStyle = hexA(c2, s.a);
-      ctx.stroke();
+      pushShape(R, cx, cy, cx, cy, s.r + hw, s.r, false, c, s.a, c, s.a);
     }
+    flushShapes(R, false);
   }
 
-  function updateDrawParticles(ctx, inst, cx, cy, inner, scale, dt, colors) {
+  function updateDrawParticles(R, inst, cx, cy, inner, scale, dt, colors) {
     const P = inst.particles;
     const spawn = (n, speed) => {
       for (let k = 0; k < n && P.length < 500; k++) {
@@ -417,15 +708,14 @@
           life: 1,
           decay: 0.5 + Math.random() * 0.7,
           size: scale * (0.002 + Math.random() * 0.005),
-          color: colors[Math.random() < 0.6 ? 0 : 1],
+          color: Math.random() < 0.6 ? 0 : 1,
         });
       }
     };
     if (audio.onset) spawn(Math.round(12 + audio.onset * 40), scale * 0.6);
     if (audio.playing && Math.random() < audio.amp * 0.8) spawn(1, scale * 0.25);
 
-    ctx.save();
-    ctx.globalCompositeOperation = "lighter";
+    const cols = colors.map(rgb);
     const drag = Math.pow(0.35, dt);
     for (let i = P.length - 1; i >= 0; i--) {
       const p = P[i];
@@ -438,24 +728,20 @@
         P.splice(i, 1);
         continue;
       }
-      ctx.globalAlpha = p.life * 0.9;
-      ctx.fillStyle = p.color;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, p.size * (0.6 + p.life), 0, Math.PI * 2);
-      ctx.fill();
+      const c = cols[p.color], a = p.life * 0.9;
+      pushShape(R, p.x, p.y, p.x, p.y, p.size * (0.6 + p.life), 0, true, c, a, c, a);
     }
-    ctx.restore();
+    flushShapes(R, true);
   }
 
   // Warp-speed starfield; speed follows loudness and kicks on beats.
-  function updateDrawStars(ctx, inst, cx, cy, W, H, dt) {
+  const WHITE = [1, 1, 1];
+  function updateDrawStars(R, inst, cx, cy, W, H, dt) {
     if (!inst.stars) {
       inst.stars = Array.from({ length: 160 }, () => ({ x: Math.random() * 2 - 1, y: Math.random() * 2 - 1, z: Math.random() }));
     }
     const speed = (audio.playing ? 0.04 : 0.005) + audio.amp * 0.45 + audio.beat * 0.6;
     const f = Math.max(W, H) * 0.5;
-    ctx.save();
-    ctx.lineCap = "round";
     for (const s of inst.stars) {
       const z0 = s.z;
       s.z -= dt * speed;
@@ -468,70 +754,75 @@
       const x0 = cx + (s.x / z0) * f * 0.3, y0 = cy + (s.y / z0) * f * 0.3;
       const x1 = cx + (s.x / s.z) * f * 0.3, y1 = cy + (s.y / s.z) * f * 0.3;
       if (x1 < 0 || x1 > W || y1 < 0 || y1 > H) continue;
-      const a = Math.min(1, (1 - s.z) * 1.2);
-      ctx.strokeStyle = `rgba(255,255,255,${a * 0.7})`;
-      ctx.lineWidth = Math.max(0.6, (1 - s.z) * f * 0.006);
-      ctx.beginPath();
-      ctx.moveTo(x0, y0);
-      ctx.lineTo(x1, y1);
-      ctx.stroke();
+      const a = Math.min(1, (1 - s.z) * 1.2) * 0.7;
+      pushShape(R, x0, y0, x1, y1, Math.max(0.6, (1 - s.z) * f * 0.006) / 2, 0, true, WHITE, a, WHITE, a);
     }
-    ctx.restore();
+    flushShapes(R, false);
   }
 
   // Full-width mirrored spectrum along the bottom edge.
-  function drawSpectrum(ctx, W, H, c1, c2) {
+  function drawSpectrum(R, W, H, c1, c2) {
     const n = 48; // per side
     const gap = W / (n * 2);
     const maxH = H * 0.2;
-    const g = ctx.createLinearGradient(0, H, 0, H - maxH);
-    g.addColorStop(0, hexA(c1, 0.85));
-    g.addColorStop(0.6, hexA(c2, 0.5));
-    g.addColorStop(1, hexA(c2, 0));
-    ctx.fillStyle = g;
+    const a = rgb(c1), b = rgb(c2);
+    // Vertical gradient: c1 @0.85 at the bottom, c2 @0.5 at 60% of maxH, transparent at maxH.
+    const at = (k) => (k <= 0.6 ? [mixRgb(a, b, k / 0.6), lerp(0.85, 0.5, k / 0.6)] : [b, lerp(0.5, 0, (k - 0.6) / 0.4)]);
+    const hw = gap * 0.3;
     for (let side = -1; side <= 1; side += 2) {
       for (let i = 0; i < n; i++) {
         const h = 2 + level(i / (n - 1)) * maxH * (1 - (i / n) * 0.3);
         const x = W / 2 + side * (i + 0.5) * gap;
-        ctx.fillRect(x - gap * 0.3, H - h, gap * 0.6, h);
+        const k = h / maxH;
+        const [c0, a0] = at(0);
+        if (k > 0.6) {
+          // Split at the gradient's middle stop so the two-color lerp matches it.
+          const mid = H - maxH * 0.6;
+          const [cm, am] = at(0.6);
+          const [ct, at_] = at(k);
+          pushShape(R, x, H, x, mid, hw, 0, false, c0, a0, cm, am);
+          pushShape(R, x, mid, x, H - h, hw, 0, false, cm, am, ct, at_);
+        } else {
+          const [ct, at_] = at(k);
+          pushShape(R, x, H, x, H - h, hw, 0, false, c0, a0, ct, at_);
+        }
       }
     }
+    flushShapes(R, false);
   }
 
-  function drawTitle(ctx, W, H) {
-    if (!track.name) return;
-    const fam = getComputedStyle(document.body).fontFamily || "sans-serif";
-    const size = Math.round(Math.min(W, H) * 0.05);
-    const x = W * 0.035, y = H - H * 0.07;
-    ctx.save();
-    ctx.shadowColor = "rgba(0,0,0,0.7)";
-    ctx.shadowBlur = size * 0.4;
-    ctx.fillStyle = "#fff";
-    ctx.font = `700 ${size}px ${fam}`;
-    ctx.fillText(track.name, x, y - size * 0.75, W * 0.6);
-    ctx.fillStyle = "rgba(255,255,255,0.7)";
-    ctx.font = `500 ${Math.round(size * 0.55)}px ${fam}`;
-    ctx.fillText(track.artist, x, y, W * 0.6);
-    ctx.restore();
+  function drawTitle(R, W, H) {
+    const t = titleImage(W, H);
+    if (!t) return;
+    R.gl.activeTexture(R.gl.TEXTURE0);
+    texFor(R, "title", t.canvas, false);
+    useQuad(R, R.tex, 0, t.top, t.canvas.width, t.canvas.height);
+    drawQuad(R);
   }
 
   // ---- per-mode scenes ----
   function drawInstance(inst, now, dt) {
-    const { canvas, ctx, mode } = inst;
+    const { canvas, mode } = inst;
+    const R = inst.gl;
     const W = canvas.width, H = canvas.height;
-    if (!W || !H) return;
+    if (!W || !H || !R || R.gl.isContextLost()) return;
+    const { gl } = R;
+    R.W = W;
+    R.H = H;
+    gl.viewport(0, 0, W, H);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     const [c1, c2] = track.colors.length > 1 ? track.colors : [track.colors[0], "#ffffff"];
-    drawBackground(ctx, inst, W, H);
+    drawBackground(R, inst, W, H);
 
     if (mode === "panel") {
       const size = Math.min(W, H);
       const cx = W / 2, cy = H / 2;
       const inner = size * (0.2 + 0.015 * audio.beat);
       const maxLen = size * 0.27;
-      drawGlow(ctx, cx, cy, inner, maxLen, c1);
-      updateDrawShocks(ctx, inst, cx, cy, inner, size, dt, c2);
-      drawRing(ctx, cx, cy, inner, maxLen, 36, c1, c2);
-      drawDisc(ctx, cx, cy, inner);
+      drawGlow(R, cx, cy, inner, maxLen, c1);
+      updateDrawShocks(R, inst, cx, cy, inner, size, dt, c2);
+      drawRing(R, cx, cy, inner, maxLen, 36, c1, c2);
+      drawDisc(R, cx, cy, inner);
       return;
     }
 
@@ -548,24 +839,25 @@
     const inner = base * ((mode === "tall" ? 0.2 : 0.16) + 0.012 * audio.beat);
     const maxLen = base * (mode === "tall" ? 0.25 : 0.2);
 
-    updateDrawStars(ctx, inst, cx, cy, W, H, dt);
-    drawGlow(ctx, cx, cy, inner, maxLen * 1.4, c1);
-    updateDrawShocks(ctx, inst, cx, cy, inner, Math.max(W, H), dt, c2);
-    if (mode === "stage") drawSpectrum(ctx, W, H, c1, c2);
-    updateDrawParticles(ctx, inst, cx, cy, inner, base, dt, [c1, c2]);
-    drawBlob(ctx, cx, cy, inner + maxLen * 0.55, maxLen * 0.9, c2);
-    drawRing(ctx, cx, cy, inner, maxLen, mode === "stage" ? 64 : 48, c1, c2, mode === "stage" ? 0.5 : 0.55);
-    drawDisc(ctx, cx, cy, inner);
-    if (mode === "stage") drawTitle(ctx, W, H);
+    updateDrawStars(R, inst, cx, cy, W, H, dt);
+    drawGlow(R, cx, cy, inner, maxLen * 1.4, c1);
+    updateDrawShocks(R, inst, cx, cy, inner, Math.max(W, H), dt, c2);
+    if (mode === "stage") drawSpectrum(R, W, H, c1, c2);
+    updateDrawParticles(R, inst, cx, cy, inner, base, dt, [c1, c2]);
+    drawBlob(R, cx, cy, inner + maxLen * 0.55, maxLen * 0.9, c2);
+    drawRing(R, cx, cy, inner, maxLen, mode === "stage" ? 64 : 48, c1, c2, mode === "stage" ? 0.5 : 0.55);
+    drawDisc(R, cx, cy, inner);
+    if (mode === "stage") drawTitle(R, W, H);
 
     if (audio.flash > 0.01) {
-      ctx.fillStyle = hexA(c2, audio.flash * 0.22);
-      ctx.fillRect(0, 0, W, H);
+      const c = rgb(c2), a = audio.flash * 0.22;
+      pushShape(R, 0, H / 2, W, H / 2, H / 2, 0, false, c, a, c, a);
+      flushShapes(R, false);
     }
   }
 
   // ---- instances & loop ----
-  const instances = new Map(); // mode -> { mode, canvas, ctx, host, bg, shocks, particles, stars, anchor }
+  const instances = new Map(); // mode -> { mode, canvas, gl, host, bg, shocks, particles, stars, anchor }
   const resizer = new ResizeObserver((entries) => {
     for (const e of entries) {
       const c = e.target;
@@ -589,7 +881,15 @@
     const canvas = document.createElement("canvas");
     canvas.className = `npv-visualizer npv-visualizer--${mode}`;
     host.appendChild(canvas);
-    inst = { mode, canvas, ctx: canvas.getContext("2d"), host, bg: null, shocks: [], particles: [], stars: null, anchor };
+    let gl = null;
+    try {
+      gl = createGL(canvas);
+    } catch (e) {
+      console.warn("[npvVisualizer] WebGL setup failed", e);
+    }
+    // A lost GPU context (driver reset, sleep) is replaced by remounting the canvas.
+    canvas.addEventListener("webglcontextlost", () => setTimeout(() => instances.get(mode)?.canvas === canvas && dropInstance(mode)));
+    inst = { mode, canvas, gl, host, bg: null, shocks: [], particles: [], stars: null, anchor, born: performance.now() };
     instances.set(mode, inst);
     resizer.observe(canvas);
     return inst;
@@ -603,9 +903,17 @@
     instances.delete(mode);
   }
 
+  // Spotify's Chromium doesn't always sync rAF to the display (it ran at ~200fps on a 100Hz screen),
+  // so skip frames to stay near the target fps (localStorage "npvVisualizer:fps", default 60).
+  // Frames are scheduled on a fixed grid so the average rate hits the target.
+  const TARGET_FPS = Math.max(15, Math.min(240, +localStorage.getItem("npvVisualizer:fps") || 60));
+  const FRAME_MS = 1000 / TARGET_FPS;
   let lastFrame = performance.now();
+  let nextFrame = 0;
   function frame(now) {
     requestAnimationFrame(frame);
+    if (now < nextFrame - 1) return;
+    nextFrame = now - nextFrame > FRAME_MS ? now + FRAME_MS : nextFrame + FRAME_MS;
     const dt = Math.min(0.1, (now - lastFrame) / 1000);
     lastFrame = now;
 
@@ -615,6 +923,12 @@
     let any = false;
     for (const inst of instances.values()) {
       if (!inst.canvas.isConnected) continue;
+      // WebGL can fail to start (e.g. while Spotify's GPU process is still starting up): retry with
+      // a fresh canvas instead of leaving an empty one over the cover.
+      if (!inst.gl && now - inst.born > 2000) {
+        dropInstance(inst.mode);
+        continue;
+      }
       inst.visible = inst.canvas.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) ?? true;
       any ||= inst.visible;
     }
